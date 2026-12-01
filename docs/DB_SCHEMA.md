@@ -89,7 +89,7 @@ clickNum → click_num
 | 추가 인덱스 | 없음 (3행 테이블이므로 불필요) |
 | 감사 컬럼 | `created_at` / `updated_at` **없음** |
 
-### 생성되는 DDL (MySQL 기준, `create-drop`)
+### 생성되는 DDL (MySQL 기준)
 
 ```sql
 DROP TABLE IF EXISTS click_table;
@@ -126,7 +126,7 @@ public class SeedData {
 
 > **⚠ ID가 삽입 순서에 종속됩니다.** `click_id`는 `AUTO_INCREMENT` 값이므로 `initClick()`의 `save()` 호출 순서가 곧 ID입니다. 프론트 `ClickBattle.jsx`의 `TEAMS_CONFIG`는 이 값을 `dbClickId: 1/2/3`으로 하드코딩하고 있어, **시드 순서를 바꾸면 화면의 학부와 점수가 뒤바뀝니다.**
 >
-> 또한 `SeedData`는 멱등하지 않습니다. `create-drop`이 아닌 환경(`update` 등)에서 재기동하면 같은 학부가 계속 누적 삽입됩니다.
+> `SeedData`는 멱등합니다. 데이터가 이미 있으면 건너뛰므로 `ddl-auto: update`에서 재기동해도 같은 학부가 다시 삽입되지 않습니다.
 
 ---
 
@@ -139,7 +139,7 @@ public class SeedData {
 | 접속 옵션 | — | `useSSL=false&serverTimezone=Asia/Seoul` |
 | 사용자 | `sa` | `${PROD_SQL_USER}` |
 | 비밀번호 | (빈 값) | `${PROD_SQL_PW}` |
-| `ddl-auto` | `create-drop` | `create-drop` |
+| `ddl-auto` | `create-drop` | `update` |
 | `format_sql` | `true` | `false` |
 
 의존성 (`build.gradle`):
@@ -160,24 +160,20 @@ implementation 'com.h2database:h2'
 
 ---
 
-## 6. 데이터 수명주기 ⚠
+## 6. 데이터 수명주기
 
-**두 프로파일 모두 `ddl-auto: create-drop`입니다.**
+`prod`는 `ddl-auto: update`, `local`은 `create-drop`입니다.
 
 ```
-애플리케이션 기동
-  → Hibernate가 click_table DROP & CREATE
-  → SeedData가 43 / 31 / 27 삽입
+애플리케이션 기동 (prod)
+  → Hibernate가 없는 테이블·컬럼만 만든다 (기존 행은 그대로)
+  → SeedData: click_table 이 비어 있을 때만 3개 학부를 0점으로 삽입
   → 서비스 중 클릭 누적
 애플리케이션 종료
-  → click_table DROP
+  → 아무것도 지우지 않는다 (다음 기동 때 점수가 그대로 남음)
 ```
 
-즉 **운영 환경에서도 재배포·재시작마다 클릭 배틀 점수가 43/31/27로 초기화됩니다.** 해커톤 시연용으로는 의도된 동작일 수 있으나, 상시 운영한다면 다음 변경이 필요합니다.
-
-1. `application-prod.yml`의 `ddl-auto`를 `validate`(권장) 또는 `none`으로 변경
-2. 스키마를 마이그레이션 도구(Flyway/Liquibase)나 수동 DDL로 관리
-3. `SeedData`를 멱등하게 수정 — 예: `if (clickRepository.count() == 0)` 가드 추가
+예전에는 두 프로파일 모두 `create-drop`이고 `SeedData`가 기동할 때마다 무조건 삽입해서, 재배포·재시작마다 점수가 초기화됐습니다. 지금도 남은 개선 후보는 `validate`(또는 `none`)와 마이그레이션 도구(Flyway/Liquibase)로 스키마를 관리하는 것입니다.
 
 ---
 
@@ -193,9 +189,9 @@ implementation 'com.h2database:h2'
 | `incrementClickNum(id)` | 아래 커스텀 JPQL | `ClickService.incrementClick()` |
 
 ```java
-@Modifying
+@Modifying(clearAutomatically = true, flushAutomatically = true)
 @Query("UPDATE Click c SET c.clickNum = c.clickNum + 1 WHERE c.clickId = :clickId")
-void incrementClickNum(@Param("clickId") Long clickId);
+int incrementClickNum(@Param("clickId") Long clickId);  // 0 이면 없는 clickId
 ```
 
 ### 동시성 처리

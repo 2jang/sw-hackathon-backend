@@ -107,34 +107,43 @@ Content-Type: application/json
 |---|---|---|---|
 | `question` | `String` | ✅ | 사용자 질문. 길이 제한·검증 없음 |
 
-**응답** `200 OK` · 선언된 Content-Type `text/event-stream`
+**응답** `200 OK` · `Content-Type: text/event-stream`
 
-응답 본문은 **LLM 답변 전문(plain text)** 입니다. JSON 래퍼가 없습니다.
+LLM이 만드는 답변을 조각이 나오는 대로 SSE 이벤트로 보냅니다(`Flux<ServerSentEvent<String>>`). 연결이 닫히면 답변이 끝난 것입니다.
 
 ```
-안녕하세요! 컴퓨터SW 학과의 졸업 요건은 다음과 같습니다. ...
+event:chunk
+data:"안녕하세요!"
+
+event:chunk
+data:" 컴퓨터SW학과의 졸업 요건은"
 ```
 
-> **⚠ 이름과 달리 스트리밍이 아닙니다.** `RouteService`가 OpenRouter의 SSE 청크를 `.reduce("", String::concat)`으로 전부 합친 뒤 `Mono<String>` 하나로 방출합니다. 클라이언트는 LLM 생성이 끝날 때까지 아무것도 받지 못합니다. 프론트의 한 글자씩 출력되는 효과는 본문을 모두 받은 뒤 적용하는 클라이언트 측 타자기 애니메이션(25ms/글자)입니다.
->
-> 또한 Spring MVC에서 `produces = text/event-stream` + `Mono` 조합은 본문에 SSE `data:` 접두사를 붙일 수 있습니다. 실제 페이로드 형식은 런타임에서 확인이 필요합니다.
+| 이벤트 | data | 의미 |
+|---|---|---|
+| `chunk` | JSON 문자열 | 답변 조각. 차례로 이어 붙이면 전체 답변 |
+| `error` | JSON 문자열 | 복구할 수 없는 오류의 안내 문구. 항상 마지막 이벤트 |
+
+data를 JSON 문자열로 감싸는 이유: SSE는 줄바꿈을 이벤트 구분에 쓰고 클라이언트가 `data:` 뒤 공백 한 칸을 지우므로, 원문을 그대로 실으면 토큰 앞 공백과 줄바꿈이 사라집니다.
 
 **서버 동작 순서**
-1. `stream: true`로 OpenRouter 호출 → SSE 청크의 `choices[0].delta.content` 누적
-2. `[DONE]` 수신 시 종료, 앞뒤 공백 제거
-3. 1단계 실패 시 `stream: false`로 **자동 폴백** → `choices[0].message.content` 사용
+1. 사이트 내용 시스템 프롬프트와 질문을 `stream: true`로 OpenRouter에 보냄
+2. 받은 청크의 `choices[0].delta.content`를 바로 `chunk` 이벤트로 보냄. 답변 맨 앞 공백만 한 번 지우고, data 없는 keep-alive 주석은 건너뜀
+3. `[DONE]`을 받으면 연결을 닫음
+4. 아무것도 보내기 전에 스트리밍이 실패하면 `stream: false`로 한 번 더 요청해 전체 답변을 `chunk` 하나로 보냄
 
 **에러**
 
 | 상황 | 결과 |
 |---|---|
-| OpenRouter 4xx/5xx | 스트리밍 실패 → 비스트리밍 폴백 시도 → 둘 다 실패 시 `500` |
-| API 키 미설정/무효 | OpenRouter가 401 → 위와 동일 경로 |
-| 청크 파싱 실패 | 해당 청크만 건너뜀 (`onErrorContinue`), 요청은 계속 진행 |
+| 시작 전에 OpenRouter 4xx/5xx, API 키 무효 | 비스트리밍 폴백 → 그것도 실패하면 `error` 이벤트 |
+| 일부를 보낸 뒤 끊김 | 폴백하지 않고 `error` 이벤트(폴백하면 같은 답이 두 번 그려진다) |
+| 답변이 비어 있음 | `error` 이벤트 |
+| 청크 하나 파싱 실패 | 그 청크만 건너뜀 |
 
 **미사용 DTO**: `ChatToLlmResponse { llmResponse }`는 정의만 되어 있고 어디서도 참조되지 않습니다. 다만 프론트가 응답을 `JSON.parse` 후 `json.llmResponse`를 찾는 코드를 남겨 두고 있어(실패 시 원문 사용), 과거 계약의 잔재로 보입니다.
 
-**클라이언트 호출 위치**: `src/widgets/layout/ChatbotUI.jsx` → `ApiClient.streamChat()` (최대 3회 재시도)
+**클라이언트 호출 위치**: `src/widgets/layout/ChatbotUI.jsx` → `ApiClient.streamChat()`. 화면은 `chunk`가 오는 대로 말풍선에 덧붙이고, 아직 아무것도 받지 못한 채 실패했을 때만 다시 요청합니다(최대 3회). 본문이 SSE가 아닌 일반 글이면(예전 서버) 다 받은 뒤 한 번에 보여 줍니다.
 
 ---
 
@@ -235,7 +244,7 @@ new Client({
 | `clickId` | `Long` | ✅ | 학부 ID (1 · 2 · 3) |
 | `clickNum` | `Integer` | ✖ | 요청에서는 무시됨 (서버가 DB 값으로 결정) |
 
-**증가폭은 항상 1입니다.** 프론트의 피버 모드는 증가값을 키우는 대신 **같은 메시지를 2번 발행**하는 방식이라 rate limit을 2배 빠르게 소진합니다.
+**증가폭은 항상 1입니다.** 프론트의 피버 모드는 증가값을 키우는 대신 **같은 메시지를 2번 발행**하는 방식이라 속도 제한을 2배 빠르게 씁니다. 속도 제한은 접속자(WebSocket 세션)마다 초당 25회이고, 정상 입력의 최대치(초당 20회)에 여유를 둔 값입니다.
 
 ### 4.3 서버 → 클라이언트 : `SUBSCRIBE /topic/clicks`
 
@@ -254,12 +263,17 @@ new Client({
 
 ### 4.4 에러 처리
 
-| 상황 | 현재 동작 |
-|---|---|
-| Rate limit 초과 (학부당 20회/초) | `RateLimitExceededException` 발생 → **`@MessageExceptionHandler`가 없어 클라이언트에 아무 응답도 가지 않음** ⚠ |
-| 존재하지 않는 `clickId` | `findById().orElseThrow()` → `NoSuchElementException`, 마찬가지로 조용히 소실 |
+거절된 클릭은 **보낸 사람에게만** `/user/queue/errors`로 알립니다(인증이 없으므로 세션 ID를 사용자 이름으로 씁니다).
 
-클라이언트 입장에서 두 경우 모두 "브로드캐스트가 오지 않음"으로만 관측됩니다.
+```json
+{ "code": "RATE_LIMITED", "message": "...", "clickId": 1 }
+```
+
+| 상황 | `code` |
+|---|---|
+| 접속자당 초당 25회 초과 | `RATE_LIMITED` |
+| 존재하지 않는 `clickId` | `UNKNOWN_CLICK_ID` |
+| 그 밖의 처리 오류 | `INTERNAL_ERROR` (`clickId`는 `null`) |
 
 ---
 
@@ -327,9 +341,9 @@ ID는 `SeedData`의 **INSERT 순서에 의존하는 `AUTO_INCREMENT` 값**이며
 
 | # | 이슈 | 영향 |
 |---|---|---|
-| 1 | `/route/stream`이 스트리밍하지 않음 | 첫 글자까지 수 초 대기 |
+| 1 | ~~`/route/stream`이 스트리밍하지 않음~~ | 해결: 조각이 나오는 대로 `chunk` 이벤트로 보냄 |
 | 2 | `ClickResponse.clinkId` 오타 | REST·WS 필드명 불일치, 양쪽 동시 수정 필요 |
-| 3 | Rate limit 초과가 무응답 | 클라이언트가 유실을 감지할 수 없음 |
+| 3 | ~~Rate limit 초과가 무응답~~ | 해결: 보낸 사람에게 `/user/queue/errors`로 알림 |
 | 4 | `SuwonNaviResponse.distance`가 실제로는 "분" | 필드명 오해 소지 |
 | 5 | `buildings` 파라미터 개수 미검증 | 500 에러 |
 | 6 | `/suwon-navi/colleges` 미사용 | 프론트가 자체 목록 사용, 두 소스가 갈릴 위험 |

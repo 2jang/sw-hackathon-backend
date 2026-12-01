@@ -136,13 +136,13 @@ src/main/resources/
 |---|---|---|
 | DataSource | H2 TCP `jdbc:h2:tcp://localhost/~/suwonai` | MySQL `ahnai1.suwon.ac.kr:5043/suwonai_database` |
 | 계정 | `sa` / (빈 값) | `${PROD_SQL_USER}` / `${PROD_SQL_PW}` |
-| `ddl-auto` | `create-drop` | `create-drop` ⚠ |
+| `ddl-auto` | `create-drop` | `update` |
 | `format_sql` | `true` | `false` |
 | `email.config.baseUrl` | `http://localhost:5041` | `${PROD_URL}` |
 
 두 프로파일 모두 `optional:file:.env[.properties]`를 import하므로 시크릿은 `.env` 파일로 주입합니다 (`.gitignore` 등록됨).
 
-> **⚠ 운영 데이터 소실**: `prod`의 `ddl-auto`가 `create-drop`이라 재시작마다 스키마가 재생성되고 `SeedData`가 초기값을 다시 심습니다. 클릭 배틀 누적 점수는 배포마다 리셋됩니다. → [DB_SCHEMA.md](DB_SCHEMA.md)
+> `prod`는 `ddl-auto: update`이고 `SeedData`가 데이터가 있으면 건너뛰므로, 재시작해도 클릭 배틀 누적 점수가 남습니다. 예전에는 `create-drop`이라 배포마다 점수가 초기화됐습니다. → [DB_SCHEMA.md](DB_SCHEMA.md)
 
 ### 시크릿
 
@@ -189,19 +189,19 @@ registry.addMapping("/**")
 ### 5.3 ClickRateLimiter
 
 ```java
-Map<Long, RequestCounter> clickRequestMap = new ConcurrentHashMap<>();
-// RequestCounter: synchronized allowRequest(), 1초 고정 윈도우, 상한 20회
+Map<String, RequestCounter> sessionCounters = new ConcurrentHashMap<>();
+// 키: WebSocket 세션 ID. RequestCounter: 1초 고정 윈도우, 상한 MAX_CLICKS_PER_SECOND(25)
 ```
 
 | 특성 | 내용 |
 |---|---|
-| 키 | `clickId` (= 학부 ID) |
-| 범위 | **전역** — 사용자·세션·IP 단위 아님 |
+| 키 | WebSocket 세션 ID (= 접속자 1명) |
 | 알고리즘 | 고정 윈도우 (sliding window 아님) |
-| 상한 | 초당 20회 |
-| 초과 시 | `RateLimitExceededException` throw |
+| 상한 | 접속자당 초당 25회. 정상 입력의 최대치(매크로 방지 초당 10회 × 피버 2배 = 20회)에 여유를 둔 값 |
+| 초과 시 | `RateLimitExceededException` → `ClickController`의 `@MessageExceptionHandler`가 보낸 사람에게만 `/user/queue/errors`로 알림 |
+| 정리 | 세션이 끊기면 `WebSocketSessionListener`가 카운터를 지운다(접속자 수만큼 맵이 늘지 않게) |
 
-> **⚠ 설계상 충돌**: 학부당 초당 20회가 *전체 사용자 합산* 한도입니다. 동시 접속자가 늘수록 대부분의 클릭이 버려집니다. 또한 `ClickService`의 예외 메시지는 "1초당 10회"로 실제 상한(20)과 불일치합니다.
+예전에는 학부(`clickId`)마다 전체 사용자 합산 초당 20회였기 때문에, 같은 학부를 누르는 사람이 많을수록 정상 클릭이 대량으로 버려졌습니다.
 
 ### 5.4 WebClientConfig
 
@@ -233,9 +233,9 @@ sequenceDiagram
     participant BR as SimpleBroker
 
     C->>CC: SEND /app/click {clickId:1}
-    CC->>CS: incrementClick(1)
-    CS->>RL: tryAcquire(1)
-    alt 한도 내 (초당 20회 미만)
+    CC->>CS: incrementClick(1, sessionId)
+    CS->>RL: tryAcquire(sessionId)
+    alt 한도 내 (접속자당 초당 25회 이하)
         RL-->>CS: true
         CS->>DB: UPDATE click_table SET click_num = click_num + 1
         CS->>DB: SELECT ... WHERE click_id = 1
@@ -247,7 +247,7 @@ sequenceDiagram
     else 한도 초과
         RL-->>CS: false
         CS--xCC: RateLimitExceededException
-        Note over CC,C: ⚠ @MessageExceptionHandler 없음<br/>클라이언트는 아무 응답도 못 받음
+        CC-->>C: /user/queue/errors {code: RATE_LIMITED, clickId}
     end
 ```
 
@@ -264,26 +264,24 @@ sequenceDiagram
 
     C->>RC: POST /route/stream {question}
     RC->>RS: streamFromLlm(request)
-    RS->>OR: POST /chat/completions (stream:true)
+    RS->>OR: POST /chat/completions (stream:true, 시스템 프롬프트 + 질문)
 
     alt 스트리밍 성공
         loop SSE 청크
             OR-->>RS: data: {choices[0].delta.content}
+            RS-->>C: event:chunk / data:"조각" (바로 전달)
         end
-        Note over RS: ⚠ reduce("", String::concat)<br/>전체 청크를 하나로 합침
-        RS-->>RC: Mono&lt;String&gt; (완성된 전체 문자열)
-    else 스트리밍 실패
+        Note over RS: [DONE] 을 받으면 연결 종료
+    else 아무것도 보내기 전에 실패
         RS->>OR: POST /chat/completions (stream:false) — 폴백
         OR-->>RS: {choices[0].message.content}
-        RS-->>RC: Mono&lt;String&gt;
+        RS-->>C: event:chunk (전체 답변 하나)
+    else 일부를 보낸 뒤 실패, 또는 빈 답변
+        RS-->>C: event:error
     end
-
-    RC-->>C: 응답 (produces: text/event-stream)
 ```
 
-> **⚠ 스트리밍이 실제로 동작하지 않음**: 컨트롤러가 `produces = TEXT_EVENT_STREAM_VALUE`를 선언하지만 반환 타입이 `Flux`가 아닌 `Mono<String>`이고, 서비스가 `.reduce("", String::concat)`로 모든 청크를 합친 뒤 한 번에 방출합니다. **클라이언트는 LLM 응답이 완전히 끝날 때까지 아무것도 받지 못합니다.** 프론트엔드도 본문을 전부 읽은 뒤 25ms/글자 타자기 효과를 적용하므로, 체감 스트리밍은 순수한 클라이언트 측 연출입니다.
->
-> 부수 효과로 MVC + `text/event-stream` + `Mono` 조합에서는 응답 본문에 SSE `data:` 접두사가 붙을 수 있어, 실제 페이로드 형식은 런타임 확인이 필요합니다.
+컨트롤러는 `Flux<ServerSentEvent<String>>`을 반환하므로 조각이 도착할 때마다 응답이 나갑니다. data는 JSON 문자열로 감싸 토큰 앞 공백과 줄바꿈이 SSE 형식에 지워지지 않게 합니다. 예전 구현은 `Mono<String>`을 반환하고 모든 청크를 `reduce`로 합쳐 한 번에 보냈기 때문에, 이름과 달리 LLM 생성이 끝날 때까지 첫 글자가 보이지 않았습니다. `ChatStreamingTest`가 첫 조각이 생성 완료보다 먼저 도착하는지를 검사합니다.
 
 ### 6.3 길찾기 (REST, 인메모리)
 
@@ -306,7 +304,7 @@ GET /suwon-navi?buildings=engineering1&buildings=backGate
 
 | 상태 | 위치 | 생명주기 | 수평 확장 시 문제 |
 |---|---|---|---|
-| 클릭 카운터 | DB `click_table` | 재시작 시 초기화 (`create-drop`) | 공유되므로 OK |
+| 클릭 카운터 | DB `click_table` | 재시작 후에도 유지 (`update`) | 공유되므로 OK |
 | Rate limit 카운터 | `ClickRateLimiter` 인메모리 Map | 프로세스 수명 | 인스턴스별 분리 → 실질 한도 N배 |
 | WebSocket 세션·구독 | SimpleBroker 인메모리 | 프로세스 수명 | **인스턴스 간 브로드캐스트 불가** |
 | 건물 그래프 | `SuwonNaviService` 상수 | 프로세스 수명 | 읽기 전용, 문제 없음 |
@@ -330,10 +328,10 @@ GET /suwon-navi?buildings=engineering1&buildings=backGate
 
 | # | 항목 | 영향 | 위치 |
 |---|---|---|---|
-| 1 | `/route/stream`이 실제로 스트리밍하지 않음 | 챗봇 첫 응답 지연 | `RouteService.streamFromLlm()` |
-| 2 | Rate limit이 사용자별이 아닌 학부별 전역 | 동시 접속 시 클릭 대량 유실 | `ClickRateLimiter.tryAcquire()` |
-| 3 | STOMP 예외 핸들러 부재 | 한도 초과가 조용히 무시됨 | `ClickController.handleClick()` |
-| 4 | `prod`의 `ddl-auto: create-drop` | 재시작마다 점수 초기화 | `application-prod.yml` |
+| 1 | ~~`/route/stream`이 실제로 스트리밍하지 않음~~ | 해결: 조각마다 `chunk` 이벤트 | `RouteService.streamFromLlm()` |
+| 2 | ~~Rate limit이 사용자별이 아닌 학부별 전역~~ | 해결: 접속자(세션)별 초당 25회 | `ClickRateLimiter.tryAcquire()` |
+| 3 | ~~STOMP 예외 핸들러 부재~~ | 해결: `/user/queue/errors`로 거절 알림 | `ClickController` |
+| 4 | ~~`prod`의 `ddl-auto: create-drop`~~ | 해결: `update`와 멱등 시드로 재시작 후에도 점수 유지 | `application-prod.yml`, `SeedData` |
 | 5 | CORS 단일 오리진 + localhost 주석 처리 | 로컬 개발 차단 | `SecurityConfig` |
 | 6 | `buildings` 파라미터 크기 미검증 | 500 에러 | `SuwonNaviService.calculatePathTime()` |
 | 7 | 인증·인가 전무 | 클릭 카운터 임의 조작 가능 | 전역 |
