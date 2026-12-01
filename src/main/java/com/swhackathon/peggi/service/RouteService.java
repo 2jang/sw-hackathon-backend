@@ -1,25 +1,25 @@
 package com.swhackathon.peggi.service;
 
-import lombok.extern.slf4j.Slf4j;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.swhackathon.peggi.dto.ChatToLlmRequest;
 import com.swhackathon.peggi.dto.OpenRouterRequest;
 import com.swhackathon.peggi.dto.OpenRouterRequest.Message;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
-import org.springframework.core.ParameterizedTypeReference;
-import org.springframework.http.codec.ServerSentEvent;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.Collections;
-import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 @RequiredArgsConstructor
@@ -31,57 +31,128 @@ public class RouteService {
     @Value("${openrouter.api.key}")
     private String openRouterApiKey;
 
-    private final String OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
-    private final String MODEL_NAME = "google/gemma-3-4b-it:free";
+    /** 테스트에서 스텁 서버로 바꿔 끼울 수 있도록 설정으로 뺀다. */
+    @Value("${openrouter.api.url:https://openrouter.ai/api/v1/chat/completions}")
+    private String openRouterApiUrl;
 
-    public Mono<String> streamFromLlm(ChatToLlmRequest request) {
-        OpenRouterRequest.Message userMessage = new Message("user", request.getQuestion());
+    @Value("${openrouter.api.model:google/gemma-3-4b-it:free}")
+    private String modelName;
+
+    /**
+     * LLM 응답을 생성되는 즉시 청크 단위로 방출한다.
+     *
+     * <p>이벤트 형식:
+     * <pre>
+     *   event: chunk   data: "<JSON 문자열>"   — 토큰 조각
+     *   event: error   data: "<JSON 문자열>"   — 복구 불가능한 오류
+     * </pre>
+     * 정상 완료는 커넥션 종료로 알린다.
+     *
+     * <p>data를 JSON 문자열로 인코딩하는 이유: SSE는 개행을 프레임 구분자로 쓰고
+     * {@code data:} 뒤의 공백 한 칸을 클라이언트가 제거하므로, 원문을 그대로 실으면
+     * LLM 토큰의 선행 공백과 줄바꿈이 손실된다.
+     */
+    public Flux<ServerSentEvent<String>> streamFromLlm(ChatToLlmRequest request) {
         OpenRouterRequest openRouterRequest = new OpenRouterRequest(
-                MODEL_NAME,
-                Collections.singletonList(userMessage),
+                modelName,
+                Collections.singletonList(new Message("user", request.getQuestion())),
                 true
         );
 
-        Flux<ServerSentEvent<String>> sseFlux = webClient.post()
-                .uri(OPENROUTER_API_URL)
+        // 첫 청크를 한 번이라도 내보냈는지 — 폴백 시 중복 응답을 막는 데 쓴다.
+        AtomicBoolean emitted = new AtomicBoolean(false);
+        AtomicBoolean leadingTrimmed = new AtomicBoolean(false);
+
+        Flux<String> tokens = requestStream(openRouterRequest)
+                .map(this::parseOpenRouterChunk)
+                .map(chunk -> trimLeadingOnce(chunk, leadingTrimmed))
+                .filter(chunk -> !chunk.isEmpty())
+                .doOnNext(chunk -> emitted.set(true));
+
+        return tokens
+                .onErrorResume(err -> recover(err, openRouterRequest, emitted))
+                .map(this::chunkEvent)
+                .onErrorResume(err -> {
+                    log.error("응답 스트림 종료(오류). Error: {}", err.getMessage(), err);
+                    return Flux.just(errorEvent());
+                })
+                // 한 글자도 못 만든 경우까지 정상 종료로 처리하면
+                // 화면에는 빈 말풍선만 남고 사용자는 이유를 알 수 없다.
+                .switchIfEmpty(Flux.defer(() -> {
+                    log.error("LLM이 빈 응답을 반환했습니다.");
+                    return Flux.just(errorEvent());
+                }));
+    }
+
+    /** OpenRouter의 SSE 응답에서 payload 라인만 추려 낸다. */
+    private Flux<String> requestStream(OpenRouterRequest body) {
+        return webClient.post()
+                .uri(openRouterApiUrl)
                 .contentType(MediaType.APPLICATION_JSON)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + openRouterApiKey)
-                .bodyValue(openRouterRequest)
+                .bodyValue(body)
                 .accept(MediaType.TEXT_EVENT_STREAM)
                 .retrieve()
                 .onStatus(HttpStatusCode::isError, res ->
-                        res.bodyToMono(String.class).flatMap(body -> {
-                            log.error("OpenRouter API 에러: {} - {}", res.statusCode(), body);
-                            return Mono.error(new RuntimeException("OpenRouter API 에러: " + res.statusCode() + " - " + body));
+                        res.bodyToMono(String.class).flatMap(errorBody -> {
+                            log.error("OpenRouter API 에러: {} - {}", res.statusCode(), errorBody);
+                            return Mono.error(new IllegalStateException(
+                                    "OpenRouter API 에러: " + res.statusCode()));
                         })
                 )
-                .bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {});
-
-        Flux<String> dataFlux = sseFlux
-                .map(ServerSentEvent::data)
-                .filter(Objects::nonNull)
+                .bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {})
+                // keep-alive 주석(": OPENROUTER PROCESSING")은 data가 null이다.
+                // map은 null을 반환하면 스트림을 오류로 끝내므로 mapNotNull로 건너뛴다.
+                .mapNotNull(ServerSentEvent::data)
                 .map(this::stripPrefix)
                 .takeUntil(line -> line.trim().equals("[DONE]"))
-                .filter(line -> !line.trim().equals("[DONE]") && !line.trim().isEmpty())
-                .map(this::parseOpenRouterChunk)
-                .onErrorContinue((err, obj) -> log.error("스트림 처리 중 오류 발생. Data: {}, Error: {}", obj, err.getMessage(), err));
+                .filter(line -> !line.trim().equals("[DONE]") && !line.trim().isEmpty());
+    }
 
-        Mono<String> streamingMono = dataFlux
-                .reduce("", String::concat)
-                .map(finalString -> {
-                    if (finalString == null || finalString.isEmpty()) {
-                        return "";
-                    }
-                    String processedString = finalString;
-                    processedString = processedString.stripTrailing();
-                    processedString = processedString.stripLeading();
-                    return processedString;
-                });
+    /**
+     * 스트리밍이 깨졌을 때의 복구 전략.
+     * 아직 아무것도 못 보냈으면 비스트리밍으로 한 번 더 시도하고,
+     * 이미 일부를 보낸 뒤라면 같은 답변을 두 번 그리게 되므로 오류로 끝낸다.
+     */
+    private Flux<String> recover(Throwable err, OpenRouterRequest request, AtomicBoolean emitted) {
+        if (emitted.get()) {
+            log.error("스트리밍 중단 (일부 전송 후). Error: {}", err.getMessage(), err);
+            return Flux.error(err);
+        }
+        log.warn("SSE 스트리밍 실패 → 비스트리밍 폴백. Error: {}", err.getMessage());
+        return fallbackNonStreaming(request).flux();
+    }
 
-        return streamingMono.onErrorResume(err -> {
-            log.error("SSE 스트리밍 실패로 비스트리밍으로 폴백합니다. Error: {}", err.getMessage(), err);
-            return fallbackNonStreaming(openRouterRequest);
-        });
+    /** 응답 맨 앞의 공백만 한 번 제거한다. 뒤쪽 공백은 스트림 특성상 클라이언트가 처리한다. */
+    private String trimLeadingOnce(String chunk, AtomicBoolean alreadyTrimmed) {
+        if (chunk.isEmpty() || alreadyTrimmed.get()) {
+            return chunk;
+        }
+        String stripped = chunk.stripLeading();
+        if (stripped.isEmpty()) {
+            return "";
+        }
+        alreadyTrimmed.set(true);
+        return stripped;
+    }
+
+    private ServerSentEvent<String> chunkEvent(String text) {
+        return ServerSentEvent.<String>builder(toJson(text)).event("chunk").build();
+    }
+
+    private ServerSentEvent<String> errorEvent() {
+        return ServerSentEvent.<String>builder(toJson("답변을 생성하는 중 오류가 발생했습니다."))
+                .event("error")
+                .build();
+    }
+
+    private String toJson(String raw) {
+        try {
+            return objectMapper.writeValueAsString(raw);
+        } catch (Exception e) {
+            log.error("SSE data 인코딩 실패. Error: {}", e.getMessage(), e);
+            return "\"\"";
+        }
     }
 
     private String stripPrefix(String rawEventData) {
@@ -96,12 +167,9 @@ public class RouteService {
             return "";
         }
         try {
-            JsonNode rootNode = objectMapper.readTree(jsonChunk);
-            JsonNode choicesNode = rootNode.path("choices");
+            JsonNode choicesNode = objectMapper.readTree(jsonChunk).path("choices");
             if (choicesNode.isArray() && !choicesNode.isEmpty()) {
-                JsonNode firstChoice = choicesNode.get(0);
-                JsonNode deltaNode = firstChoice.path("delta");
-                JsonNode contentNode = deltaNode.path("content");
+                JsonNode contentNode = choicesNode.get(0).path("delta").path("content");
                 if (contentNode.isTextual()) {
                     return contentNode.asText();
                 }
@@ -120,40 +188,35 @@ public class RouteService {
         );
 
         return webClient.post()
-                .uri(OPENROUTER_API_URL)
+                .uri(openRouterApiUrl)
                 .contentType(MediaType.APPLICATION_JSON)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + openRouterApiKey)
                 .bodyValue(nonStreamRequest)
                 .accept(MediaType.APPLICATION_JSON)
                 .retrieve()
                 .onStatus(HttpStatusCode::isError, res ->
-                        res.bodyToMono(String.class).flatMap(body -> {
-                            log.error("OpenRouter API 에러(Non-Stream): {} - {}", res.statusCode(), body);
-                            return Mono.error(new RuntimeException("OpenRouter API 에러(Non-Stream): " + res.statusCode() + " - " + body));
+                        res.bodyToMono(String.class).flatMap(errorBody -> {
+                            log.error("OpenRouter API 에러(Non-Stream): {} - {}", res.statusCode(), errorBody);
+                            return Mono.error(new IllegalStateException(
+                                    "OpenRouter API 에러(Non-Stream): " + res.statusCode()));
                         })
                 )
                 .bodyToMono(String.class)
                 .map(this::parseNonStreamingOpenRouterResponse)
-                .onErrorResume(err -> {
-                    log.error("Non-Stream 요청도 실패했습니다. Error: {}", err.getMessage(), err);
-                    return Mono.error(err);
-                });
+                .filter(answer -> !answer.isEmpty());
     }
 
     private String parseNonStreamingOpenRouterResponse(String json) {
         try {
-            JsonNode rootNode = objectMapper.readTree(json);
-            JsonNode choicesNode = rootNode.path("choices");
+            JsonNode choicesNode = objectMapper.readTree(json).path("choices");
             if (choicesNode.isArray() && !choicesNode.isEmpty()) {
-                JsonNode firstChoice = choicesNode.get(0);
-                JsonNode messageNode = firstChoice.path("message");
-                JsonNode contentNode = messageNode.path("content");
+                JsonNode contentNode = choicesNode.get(0).path("message").path("content");
                 if (contentNode.isTextual()) {
-                    return contentNode.asText();
+                    return contentNode.asText().strip();
                 }
             }
         } catch (Exception e) {
-            log.error("OpenRouter 응답 파싱 오류(Non-Stream). Body: '{}', Error: {}", json, e.getMessage(), e);
+            log.error("OpenRouter 응답 파싱 오류(Non-Stream). Error: {}", e.getMessage(), e);
         }
         return "";
     }
