@@ -1,0 +1,55 @@
+# 홈서버용 실행 정의.
+#
+#   주소: https://suwonai-backend.2jang.dev → (Cloudflare Tunnel) → 127.0.0.1:8131
+#   화면: https://suwonai.2jang.dev (sw-hackathon-react, Cloudflare Pages)
+#
+# 원래 구성과 다른 점
+#   - 저장소에 Dockerfile 이 없어 새로 썼다(Gradle 빌드 → JRE 17 실행).
+#   - prod 프로필로 실행한다(포트 5041).
+#   - DB 는 홈서버 공용 MySQL(servers-mysql)의 suwonai_database 를 쓴다.
+#     application-prod.yml 에 고정된 예전 DB 주소는 SPRING_DATASOURCE_URL 로 덮어쓰고,
+#     계정과 비밀번호는 PROD_SQL_USER, PROD_SQL_PW 로 넣는다(.env.homeserver, homeserver/make-env.sh 가 만든다).
+#   - 챗봇의 OpenRouter 키는 홈서버 공용 파일(~/Servers/_infra/secrets/llm.env)의
+#     OPENROUTER_API_KEY 에서 읽는다. 스프링이 이 환경 변수를 openrouter.api.key 설정으로
+#     읽으므로 이름을 바꿔 줄 필요가 없다. 파일이 없어도 실행된다(챗봇 응답만 실패한다).
+#   - HTTPS 는 Cloudflare Tunnel 이 맡는다. nginx 를 쓰지 않는다.
+#
+# 알아 둘 것
+#   - ddl-auto 가 create-drop 이라 서버를 다시 시작하면 click_table 을 새로 만들고
+#     클릭 수가 처음 값으로 돌아간다(저장소의 원래 동작).
+#
+# 실행
+#   ~/Servers/_infra/bin/provision-db.sh suwonai_database    (처음 한 번)
+#   homeserver/make-env.sh
+#   docker compose -f compose.homeserver.yml up -d --build
+name: servers-suwonai
+
+services:
+  api:
+    build: .
+    image: servers/sw-hackathon-backend
+    container_name: servers-suwonai-api
+    restart: on-failure
+    ports:
+      - "127.0.0.1:8131:5041"
+    env_file:
+      - .env.homeserver
+      - path: ../_infra/secrets/llm.env
+        required: false
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      TZ: Asia/Seoul
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=60"
+    mem_limit: 768m
+    networks:
+      - servers-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:5041/suwon-navi/colleges"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+networks:
+  servers-net:
+    external: true

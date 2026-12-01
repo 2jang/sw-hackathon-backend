@@ -37,3 +37,6 @@ out/
 
 ### VS Code ###
 .vscode/
+
+### 홈서버 전용 설정 ###
+.env.homeserver
