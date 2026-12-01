@@ -27,7 +27,9 @@ spring:
 
   jpa:
     hibernate:
-      ddl-auto: create-drop
+      # create-drop 이면 재기동할 때마다 테이블이 삭제·재생성되어 누적 클릭 수가 사라진다.
+      # update 는 없는 테이블·컬럼만 만들고 기존 행은 보존한다.
+      ddl-auto: update
     properties:
       hibernate:
         format_sql: false
