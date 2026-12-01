@@ -12,4 +12,10 @@ spring:
 openrouter:
   api:
     key: your_openrouter_api_key
+    # 모델: Claude Haiku 5.5(예전 기본값 gemma-3-4b-it:free 는 OpenRouter 에서 없어졌다). OPENROUTER_MODEL 로 바꿀 수 있다.
+    model: ${OPENROUTER_MODEL:anthropic/claude-haiku-5.5}
+    # 추론 강도: low(빠르고 싸게). OPENROUTER_REASONING_EFFORT 로 바꾸고, 비우면 보내지 않는다.
+    reasoning-effort: ${OPENROUTER_REASONING_EFFORT:low}
+    # 주소: 테스트에서 스텁 서버로 바꿀 때 OPENROUTER_API_URL 을 쓴다.
+    url: ${OPENROUTER_API_URL:https://openrouter.ai/api/v1/chat/completions}
 

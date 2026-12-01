@@ -18,7 +18,7 @@ import org.springframework.http.codec.ServerSentEvent;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
-import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 
 @Service
@@ -27,23 +27,36 @@ import java.util.Objects;
 public class RouteService {
     private final WebClient webClient;
     private final ObjectMapper objectMapper;
+    private final ChatbotSystemPrompt systemPrompt;
 
     @Value("${openrouter.api.key}")
     private String openRouterApiKey;
 
-    private final String OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
-    private final String MODEL_NAME = "google/gemma-3-4b-it:free";
+    /** 테스트에서 스텁 서버로 바꿔 끼울 수 있도록 설정으로 뺀다. */
+    @Value("${openrouter.api.url:https://openrouter.ai/api/v1/chat/completions}")
+    private String openRouterApiUrl;
+
+    @Value("${openrouter.api.model:google/gemma-3-4b-it:free}")
+    private String modelName;
+
+    /** 추론 강도(low, medium, high 등). 비우면 보내지 않는다. */
+    @Value("${openrouter.api.reasoning-effort:}")
+    private String reasoningEffort;
 
     public Mono<String> streamFromLlm(ChatToLlmRequest request) {
+        // 사이트 내용(학과, 졸업 요건, 건물, 기능)을 시스템 프롬프트로 함께 보낸다(ChatbotSystemPrompt).
         OpenRouterRequest.Message userMessage = new Message("user", request.getQuestion());
         OpenRouterRequest openRouterRequest = new OpenRouterRequest(
-                MODEL_NAME,
-                Collections.singletonList(userMessage),
+                modelName,
+                List.of(new Message("system", systemPrompt.text()), userMessage),
                 true
         );
+        if (!reasoningEffort.isBlank()) {
+            openRouterRequest.setReasoning(new OpenRouterRequest.Reasoning(reasoningEffort));
+        }
 
         Flux<ServerSentEvent<String>> sseFlux = webClient.post()
-                .uri(OPENROUTER_API_URL)
+                .uri(openRouterApiUrl)
                 .contentType(MediaType.APPLICATION_JSON)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + openRouterApiKey)
                 .bodyValue(openRouterRequest)
@@ -118,9 +131,10 @@ public class RouteService {
                 originalRequest.getMessages(),
                 false
         );
+        nonStreamRequest.setReasoning(originalRequest.getReasoning());
 
         return webClient.post()
-                .uri(OPENROUTER_API_URL)
+                .uri(openRouterApiUrl)
                 .contentType(MediaType.APPLICATION_JSON)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + openRouterApiKey)
                 .bodyValue(nonStreamRequest)
