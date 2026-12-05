@@ -25,6 +25,8 @@ repositories {
 
 dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-web'
+	// OpenAPI 문서(/v3/api-docs). 화면은 /docs 의 Scalar(resources/docs/scalar.html). Spring Boot 3.4.5 에 맞춘 판
+	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-api:2.8.8'
 	compileOnly 'org.projectlombok:lombok'
 	annotationProcessor 'org.projectlombok:lombok'
 	testImplementation 'org.springframework.boot:spring-boot-starter-test'

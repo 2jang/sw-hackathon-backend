@@ -7,6 +7,8 @@ import com.swhackathon.peggi.dto.ClickResponse;
 import com.swhackathon.peggi.exception.RateLimitExceededException;
 import com.swhackathon.peggi.exception.UnknownClickIdException;
 import com.swhackathon.peggi.service.ClickService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
+@Tag(name = "클릭 수", description = "학과 카드 클릭 수. 클릭은 WebSocket(STOMP) /app/click 으로 보내고, 바뀐 값은 /topic/clicks 로 모두에게 알린다.")
 @RestController
 @RequiredArgsConstructor
 @Slf4j
@@ -82,6 +85,7 @@ public class ClickController {
                 sessionId, ERROR_DESTINATION, payload, headers.getMessageHeaders());
     }
 
+    @Operation(summary = "학과별 클릭 수", description = "학과 카드가 지금까지 눌린 횟수 목록입니다.")
     @GetMapping("/click-num")
     public List<ClickResponse> getAllClickNums() {
         return clickService.getClickNum();
