@@ -18,4 +18,7 @@ openrouter:
     reasoning-effort: ${OPENROUTER_REASONING_EFFORT:low}
     # 주소: 테스트에서 스텁 서버로 바꿀 때 OPENROUTER_API_URL 을 쓴다.
     url: ${OPENROUTER_API_URL:https://openrouter.ai/api/v1/chat/completions}
+    # 먼저 보낼 처리 업체(쉼표로 여러 곳). 같은 모델을 여러 업체가 처리하고 프롬프트 캐시는 업체마다 따로라서
+    # 한 업체에 먼저 보낸다(실패하면 OpenRouter 가 다른 업체로 넘긴다). OPENROUTER_PROVIDER_ORDER 를 비우면 보내지 않는다.
+    provider-order: ${OPENROUTER_PROVIDER_ORDER:anthropic}
 

@@ -1,5 +1,6 @@
 package com.swhackathon.peggi.chat;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.swhackathon.peggi.dto.ChatToLlmRequest;
 import com.swhackathon.peggi.service.RouteService;
@@ -108,6 +109,30 @@ class ChatStreamingTest {
         assertThat(String.join("", received))
                 .as("조각을 이어 붙이면 원문과 같아야 한다")
                 .isEqualTo(String.join("", StubLlmController.TOKENS).strip());
+    }
+
+    @Test
+    @DisplayName("시스템 프롬프트에 캐시 표시를 붙이고, 캐시가 맞도록 처리 업체 순서를 함께 보낸다")
+    void sendsCacheMarkOnSystemPromptAndProviderOrder() throws Exception {
+        pointLlmAt("/__test__/llm/stream");
+        StubLlmController.LAST_BODY.set(null);
+
+        callStream().collectList().block(Duration.ofSeconds(20));
+
+        JsonNode body = objectMapper.readTree(StubLlmController.LAST_BODY.get());
+        JsonNode system = body.path("messages").get(0);
+        assertThat(system.path("role").asText()).isEqualTo("system");
+        assertThat(system.path("content").size()).isEqualTo(1);
+        JsonNode part = system.path("content").get(0);
+        assertThat(part.path("type").asText()).isEqualTo("text");
+        assertThat(part.path("text").asText()).contains("지능형SW융합대학");
+        assertThat(part.path("cache_control").path("type").asText()).isEqualTo("ephemeral");
+
+        JsonNode user = body.path("messages").get(1);
+        assertThat(user.path("role").asText()).isEqualTo("user");
+        assertThat(user.path("content").asText()).isEqualTo("지능형SW융합대학이 뭔가요?");
+
+        assertThat(body.path("provider").path("order").get(0).asText()).isEqualTo("anthropic");
     }
 
     @Test

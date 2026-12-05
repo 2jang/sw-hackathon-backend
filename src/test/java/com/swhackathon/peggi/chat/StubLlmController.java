@@ -6,12 +6,14 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Flux;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * OpenRouter를 대신하는 테스트용 스텁.
@@ -26,12 +28,27 @@ public class StubLlmController {
     public static final List<String> TOKENS = List.of("수원대", " 지능형", "SW융합대학", "입니다", ".");
     public static final Duration TOKEN_INTERVAL = Duration.ofMillis(120);
 
+    /** OpenRouter가 마지막 조각에 싣는 사용량(캐시 포함). 글자는 비어 있다. */
+    static final String USAGE_CHUNK = "{\"provider\":\"Anthropic\","
+            + "\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],"
+            + "\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":50,\"cost\":0.0003,"
+            + "\"prompt_tokens_details\":{\"cached_tokens\":2990,\"cache_write_tokens\":0}}}";
+
+    /** 마지막으로 받은 요청 본문. 서버가 OpenRouter에 무엇을 보내는지 확인할 때 쓴다. */
+    public static final AtomicReference<String> LAST_BODY = new AtomicReference<>();
+
     /** 정상 스트리밍: OpenRouter의 SSE 청크 형식을 그대로 흉내 낸다. */
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<ServerSentEvent<String>> stream() {
+    public Flux<ServerSentEvent<String>> stream(@RequestBody String body) {
+        LAST_BODY.set(body);
+        return tokens();
+    }
+
+    private Flux<ServerSentEvent<String>> tokens() {
         return Flux.fromIterable(TOKENS)
                 .delayElements(TOKEN_INTERVAL)
                 .map(token -> ServerSentEvent.<String>builder(deltaChunk(token)).build())
+                .concatWith(Flux.just(ServerSentEvent.<String>builder(USAGE_CHUNK).build()))
                 .concatWith(Flux.just(ServerSentEvent.<String>builder("[DONE]").build()));
     }
 
@@ -44,7 +61,7 @@ public class StubLlmController {
     public Flux<ServerSentEvent<String>> keepAlive() {
         Flux<ServerSentEvent<String>> processing = Flux.range(0, 2)
                 .map(i -> ServerSentEvent.<String>builder().comment("OPENROUTER PROCESSING").build());
-        return processing.concatWith(stream());
+        return processing.concatWith(tokens());
     }
 
     /** 스트리밍 도중 끊기는 상황. */

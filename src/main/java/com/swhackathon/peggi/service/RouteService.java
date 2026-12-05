@@ -18,6 +18,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -43,6 +44,10 @@ public class RouteService {
     @Value("${openrouter.api.reasoning-effort:}")
     private String reasoningEffort;
 
+    /** 먼저 보낼 처리 업체(쉼표로 여러 곳). 비우면 보내지 않는다. */
+    @Value("${openrouter.api.provider-order:}")
+    private String providerOrder;
+
     /**
      * LLM 응답을 생성되는 즉시 청크 단위로 방출한다.
      *
@@ -59,13 +64,21 @@ public class RouteService {
      */
     public Flux<ServerSentEvent<String>> streamFromLlm(ChatToLlmRequest request) {
         // 사이트 내용(학과, 졸업 요건, 건물, 기능)을 시스템 프롬프트로 함께 보낸다(ChatbotSystemPrompt).
+        // 요청마다 같은 글이라 캐시 표시를 붙인다.
         OpenRouterRequest openRouterRequest = new OpenRouterRequest(
                 modelName,
-                List.of(new Message("system", systemPrompt.text()), new Message("user", request.getQuestion())),
+                List.of(Message.cached("system", systemPrompt.text()), new Message("user", request.getQuestion())),
                 true
         );
         if (!reasoningEffort.isBlank()) {
             openRouterRequest.setReasoning(new OpenRouterRequest.Reasoning(reasoningEffort));
+        }
+        List<String> providers = Arrays.stream(providerOrder.split(","))
+                .map(String::trim)
+                .filter(name -> !name.isEmpty())
+                .toList();
+        if (!providers.isEmpty()) {
+            openRouterRequest.setProvider(new OpenRouterRequest.Provider(providers));
         }
 
         // 첫 청크를 한 번이라도 내보냈는지 — 폴백 시 중복 응답을 막는 데 쓴다.
@@ -176,7 +189,9 @@ public class RouteService {
             return "";
         }
         try {
-            JsonNode choicesNode = objectMapper.readTree(jsonChunk).path("choices");
+            JsonNode root = objectMapper.readTree(jsonChunk);
+            logUsage(root);
+            JsonNode choicesNode = root.path("choices");
             if (choicesNode.isArray() && !choicesNode.isEmpty()) {
                 JsonNode contentNode = choicesNode.get(0).path("delta").path("content");
                 if (contentNode.isTextual()) {
@@ -196,6 +211,7 @@ public class RouteService {
                 false
         );
         nonStreamRequest.setReasoning(originalRequest.getReasoning());
+        nonStreamRequest.setProvider(originalRequest.getProvider());
 
         return webClient.post()
                 .uri(openRouterApiUrl)
@@ -218,7 +234,9 @@ public class RouteService {
 
     private String parseNonStreamingOpenRouterResponse(String json) {
         try {
-            JsonNode choicesNode = objectMapper.readTree(json).path("choices");
+            JsonNode root = objectMapper.readTree(json);
+            logUsage(root);
+            JsonNode choicesNode = root.path("choices");
             if (choicesNode.isArray() && !choicesNode.isEmpty()) {
                 JsonNode contentNode = choicesNode.get(0).path("message").path("content");
                 if (contentNode.isTextual()) {
@@ -229,5 +247,22 @@ public class RouteService {
             log.error("OpenRouter 응답 파싱 오류(Non-Stream). Error: {}", e.getMessage(), e);
         }
         return "";
+    }
+
+    /** 마지막 조각(비스트리밍이면 응답 본문)에 실려 오는 사용량(캐시 읽기·쓰기 포함)과 처리 업체를 기록한다. */
+    private void logUsage(JsonNode root) {
+        JsonNode usage = root.path("usage");
+        if (!usage.isObject()) {
+            return;
+        }
+        JsonNode details = usage.path("prompt_tokens_details");
+        JsonNode cost = usage.path("cost");
+        log.info("챗봇 사용량: 처리 {}, 입력 {}토큰(캐시 읽기 {}, 캐시 쓰기 {}), 출력 {}토큰, 비용 ${}",
+                root.path("provider").asText("?"),
+                usage.path("prompt_tokens").asText("?"),
+                details.path("cached_tokens").asInt(0),
+                details.path("cache_write_tokens").asInt(0),
+                usage.path("completion_tokens").asText("?"),
+                cost.isNumber() ? cost.decimalValue().toPlainString() : "?");
     }
 }
